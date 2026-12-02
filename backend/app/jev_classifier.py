@@ -39,8 +39,9 @@ class JevClassifier:
         frames_bgr: list[np.ndarray] | np.ndarray,
         person_count: int,
         allow_fall_without_pose: bool = False,
+        allow_aggression_occlusion: bool = False,
     ) -> JevClassification | None:
-        """Build a 640x480 2x2 temporal storyboard (up to 4 frames) and classify via Jev."""
+        """Build a 1280x720 2x2 temporal storyboard (up to 4 frames) and classify via Jev."""
         if not self.api_key:
             return None
         if person_count < 1 and not allow_fall_without_pose:
@@ -90,14 +91,16 @@ class JevClassifier:
                 ),
             }
         }
-        if person_count >= 2:
+        check_aggression = person_count >= 2 or allow_aggression_occlusion
+        if check_aggression:
             questions["aggression"] = {
                 "type": "noul",
                 "instructions": (
                     "This 2x2 grid shows 4 sequential frames in time (T1 to T4). "
-                    "Are two or more people fighting, hitting, punching, slapping, kicking, "
-                    "pushing, or in physical struggle? Answer false if they are calmly standing, "
-                    "talking, or hugging gently."
+                    "Are two people engaged in physical aggression, fighting, hitting, punching, "
+                    "slapping, pushing, grabbing, wrestling, or making aggressive/threatening "
+                    "striking motions toward each other? Answer true even for brief or "
+                    "simulated strikes/shoves. Answer false only if they are clearly calm."
                 ),
             }
 
@@ -127,6 +130,6 @@ class JevClassifier:
         answers = data.get("answers", {})
         fall_score = float(answers.get("fall", {}).get("noul", 0.0))
         agg_score = (
-            float(answers.get("aggression", {}).get("noul", 0.0)) if person_count >= 2 else 0.0
+            float(answers.get("aggression", {}).get("noul", 0.0)) if check_aggression else 0.0
         )
         return JevClassification(fall_score=fall_score, aggression_score=agg_score)

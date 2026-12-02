@@ -25,6 +25,10 @@ export function initLiveMonitor(backendUrl: string): void {
   const aggSlider = document.getElementById("agg-th-slider") as HTMLInputElement | null;
   const fallValEl = document.getElementById("fall-th-val");
   const aggValEl = document.getElementById("agg-th-val");
+  const sourceStatusEl = document.getElementById("source-status");
+  const ytInput = document.getElementById("youtube-url") as HTMLInputElement | null;
+  const ytBtn = document.getElementById("btn-youtube") as HTMLButtonElement | null;
+  const webcamBtn = document.getElementById("btn-webcam") as HTMLButtonElement | null;
 
   let activeEvent: EventRecord | null = null;
   let recentEvents: EventRecord[] = [];
@@ -155,6 +159,37 @@ export function initLiveMonitor(backendUrl: string): void {
     if (aggValEl) aggValEl.textContent = val.toFixed(2);
     void saveThreshold("jev_aggression_threshold", val);
   });
+
+  async function switchSource(mode: "webcam" | "youtube"): Promise<void> {
+    const url = ytInput?.value.trim() || "";
+    if (mode === "youtube" && !url) return;
+    if (ytBtn) ytBtn.disabled = true;
+    if (webcamBtn) webcamBtn.disabled = true;
+    if (sourceStatusEl) sourceStatusEl.textContent = "Fuente: Cargando...";
+    try {
+      const res = await fetch(`${backendUrl}/api/source`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(mode === "youtube" ? { mode, url } : { mode }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: "Error" }));
+        if (sourceStatusEl) sourceStatusEl.textContent = `Fuente: Error (${err.detail || res.status})`;
+        return;
+      }
+      const data = await res.json();
+      if (sourceStatusEl) {
+        sourceStatusEl.textContent =
+          data.mode === "youtube" ? `Fuente: YouTube (${data.title})` : "Fuente: Webcam";
+      }
+    } finally {
+      if (ytBtn) ytBtn.disabled = false;
+      if (webcamBtn) webcamBtn.disabled = false;
+    }
+  }
+
+  ytBtn?.addEventListener("click", () => void switchSource("youtube"));
+  webcamBtn?.addEventListener("click", () => void switchSource("webcam"));
 
   async function connectWebRTC(): Promise<void> {
     if (!videoEl) return;

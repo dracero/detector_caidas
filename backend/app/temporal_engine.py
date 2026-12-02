@@ -222,6 +222,10 @@ class TemporalEventEngine:
         self.history_window_s = history_window_s
         self._cameras: dict[str, _CameraState] = {}
 
+    def reset_camera(self, camera_id: str) -> None:
+        """Clear tracking and candidate state when switching video sources."""
+        self._cameras.pop(camera_id, None)
+
     def process_frame(
         self,
         camera_id: str,

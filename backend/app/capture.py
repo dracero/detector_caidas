@@ -11,6 +11,7 @@ from typing import Protocol
 
 import cv2
 import numpy as np
+import yt_dlp
 
 
 @dataclass(slots=True)
@@ -89,6 +90,68 @@ class WebcamSource:
             self._cap = None
 
 
+class YouTubeSource:
+    """Streams a YouTube video URL at real-time 1x FPS via yt-dlp + OpenCV."""
+
+    def __init__(self, camera_id: str, url: str) -> None:
+        self.camera_id = camera_id
+        self.url = url
+        self.title = url
+        self._cap: cv2.VideoCapture | None = None
+        self._frame_id = 0
+        self._frame_interval = 1.0 / 30.0
+        self._last_read_ts = 0.0
+
+    def start(self) -> None:
+        ydl_opts = {
+            "format": "best[ext=mp4][height<=720]/best[height<=720]/best",
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(self.url, download=False)
+            stream_url = info.get("url")
+            self.title = info.get("title") or self.url
+        if not stream_url:
+            raise RuntimeError("No playable stream URL found for YouTube link")
+
+        cap = cv2.VideoCapture(stream_url)
+        if not cap.isOpened():
+            raise RuntimeError("Unable to open resolved YouTube video stream")
+
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if fps and 5.0 <= fps <= 60.0:
+            self._frame_interval = 1.0 / float(fps)
+        self._cap = cap
+        self._last_read_ts = time.time()
+
+    def read(self) -> FramePacket | None:
+        if self._cap is None:
+            return None
+        now = time.time()
+        elapsed = now - self._last_read_ts
+        if elapsed < self._frame_interval:
+            time.sleep(self._frame_interval - elapsed)
+        self._last_read_ts = time.time()
+
+        ok, frame = self._cap.read()
+        if not ok or frame is None:
+            return None
+        self._frame_id += 1
+        return FramePacket(
+            camera_id=self.camera_id,
+            frame_id=self._frame_id,
+            timestamp=time.time(),
+            frame_bgr=frame,
+        )
+
+    def stop(self) -> None:
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
+
+
 class RingBuffer:
     """Thread-safe bounded RAM buffer storing recent raw frames per camera."""
 
@@ -121,8 +184,12 @@ class RingBuffer:
             # Fallback to closest frame if exact frame was evicted
             return min(buf, key=lambda p: abs(p.frame_id - frame_id))
 
+    def clear(self, camera_id: str) -> None:
+        with self._lock:
+            self._buffers.pop(camera_id, None)
+
     def get_sequence(
-        self, camera_id: str, offsets_s: tuple[float, ...] = (1.2, 0.8, 0.4, 0.0)
+        self, camera_id: str, offsets_s: tuple[float, ...] = (0.9, 0.6, 0.3, 0.0)
     ) -> list[np.ndarray]:
         """Return frames closest to (latest_ts - offset) for temporal classification."""
         with self._lock:

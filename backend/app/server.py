@@ -8,13 +8,14 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
+from typing import Literal
 
 import cv2
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from app.capture import CaptureWorker, RingBuffer, WebcamSource
+from app.capture import CaptureWorker, RingBuffer, WebcamSource, YouTubeSource
 from app.config import settings
 from app.jev_classifier import JevClassifier
 from app.pose_engine import PoseEngine
@@ -38,6 +39,11 @@ class EventStatusUpdate(BaseModel):
 class ThresholdSettingsUpdate(BaseModel):
     jev_fall_threshold: float | None = None
     jev_aggression_threshold: float | None = None
+
+
+class SourceSwitchRequest(BaseModel):
+    mode: Literal["webcam", "youtube"]
+    url: str | None = None
 
 
 class EventBroadcaster:
@@ -153,6 +159,7 @@ class InferencePipeline:
         self._last_processed_id = -1
         self._last_jev_ts = 0.0
         self._last_person_seen_ts = 0.0
+        self._last_multi_person_ts = 0.0
         self._jev_in_flight = False
         self._last_jev_event_ts: dict[EventType, float] = {}
         self.fps = 0.0
@@ -211,7 +218,10 @@ class InferencePipeline:
                 person_count = len(detections)
                 if person_count >= 1:
                     self._last_person_seen_ts = now_jev
+                if person_count >= 2:
+                    self._last_multi_person_ts = now_jev
                 recently_seen = (now_jev - self._last_person_seen_ts) <= 8.0
+                recently_multi = (now_jev - self._last_multi_person_ts) <= 5.0
                 if (
                     (person_count >= 1 or recently_seen)
                     and not self._jev_in_flight
@@ -230,6 +240,7 @@ class InferencePipeline:
                             packet.timestamp,
                             person_count,
                             allow_fall_without_pose=recently_seen,
+                            allow_aggression_occlusion=recently_multi,
                         ),
                         self.loop,
                     )
@@ -253,6 +264,7 @@ class InferencePipeline:
         timestamp: float,
         person_count: int,
         allow_fall_without_pose: bool = False,
+        allow_aggression_occlusion: bool = False,
     ) -> None:
         try:
             assert self.jev_classifier is not None
@@ -260,6 +272,7 @@ class InferencePipeline:
                 frames_bgr,
                 person_count,
                 allow_fall_without_pose=allow_fall_without_pose,
+                allow_aggression_occlusion=allow_aggression_occlusion,
             )
             if res is None:
                 return
@@ -282,7 +295,9 @@ class InferencePipeline:
             triggered: list[tuple[EventType, float]] = []
             if res.fall_score >= settings.jev_fall_threshold:
                 triggered.append(("FALL", res.fall_score))
-            if person_count >= 2 and res.aggression_score >= settings.jev_aggression_threshold:
+            if (
+                person_count >= 2 or allow_aggression_occlusion
+            ) and res.aggression_score >= settings.jev_aggression_threshold:
                 triggered.append(("AGGRESSION", res.aggression_score))
 
             for ev_type, conf in triggered:
@@ -314,6 +329,17 @@ class InferencePipeline:
             confidence=ev.confidence,
         )
         await self.broadcaster.broadcast(record)
+
+    def reset_state(self) -> None:
+        """Reset transient tracking and grace timers when switching video sources."""
+        with self._state_lock:
+            self._latest_poses = []
+            self._alert_label = None
+            self._alert_until = 0.0
+        self._last_processed_id = -1
+        self._last_person_seen_ts = 0.0
+        self._last_multi_person_ts = 0.0
+        self.temporal_engine.reset_camera(self.camera_id)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -393,15 +419,19 @@ def create_app(enable_hardware: bool = True) -> FastAPI:
         app.state.event_store = event_store
         app.state.broadcaster = broadcaster
         app.state.capture_worker = capture_worker
+        app.state.ring_buffer = ring_buffer if enable_hardware else None
         app.state.pipeline = pipeline
+        app.state.source_mode = "webcam"
+        app.state.source_title = "Webcam"
+        app.state.source_lock = asyncio.Lock()
 
         try:
             yield
         finally:
             if pipeline is not None:
                 pipeline.stop()
-            if capture_worker is not None:
-                capture_worker.stop()
+            if app.state.capture_worker is not None:
+                app.state.capture_worker.stop()
             if jev_classifier is not None:
                 await jev_classifier.close()
             await webrtc_manager.close_all()
@@ -424,7 +454,56 @@ def create_app(enable_hardware: bool = True) -> FastAPI:
             "status": "ok",
             "camera_running": bool(capture_worker and capture_worker.running),
             "inference_fps": round(pipeline.fps, 1) if pipeline else 0.0,
+            "source_mode": getattr(app.state, "source_mode", "webcam"),
+            "source_title": getattr(app.state, "source_title", "Webcam"),
         }
+
+    @app.post("/api/source")
+    async def switch_source(body: SourceSwitchRequest) -> dict[str, str]:
+        ring_buffer = getattr(app.state, "ring_buffer", None)
+        pipeline = getattr(app.state, "pipeline", None)
+        if ring_buffer is None or pipeline is None:
+            raise HTTPException(status_code=503, detail="Hardware pipeline not initialized")
+
+        async with app.state.source_lock:
+            if body.mode == "youtube":
+                url = (body.url or "").strip()
+                if not (url.startswith("http://") or url.startswith("https://")):
+                    raise HTTPException(status_code=400, detail="Invalid YouTube URL")
+                new_source = YouTubeSource(camera_id=settings.camera_id, url=url)
+            else:
+                new_source = WebcamSource(
+                    camera_id=settings.camera_id,
+                    device=settings.camera_device,
+                    width=settings.capture_width,
+                    height=settings.capture_height,
+                    fps=settings.capture_fps,
+                )
+
+            old_worker: CaptureWorker | None = getattr(app.state, "capture_worker", None)
+            if old_worker is not None:
+                await asyncio.to_thread(old_worker.stop)
+
+            ring_buffer.clear(settings.camera_id)
+            pipeline.reset_state()
+
+            new_worker = CaptureWorker(source=new_source, ring_buffer=ring_buffer)
+            try:
+                await asyncio.to_thread(new_worker.start)
+            except Exception as exc:
+                app.state.capture_worker = None
+                raise HTTPException(
+                    status_code=400, detail=f"Failed to open source: {exc}"
+                ) from exc
+
+            app.state.capture_worker = new_worker
+            app.state.source_mode = body.mode
+            app.state.source_title = getattr(new_source, "title", "Webcam")
+            return {
+                "status": "ok",
+                "mode": body.mode,
+                "title": app.state.source_title,
+            }
 
     @app.post("/api/webrtc/offer")
     async def webrtc_offer(offer: WebRTCOffer) -> dict[str, str]:

@@ -21,9 +21,9 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("TYPESAFE_API_KEY", "POSE_TYPESAFE_API_KEY"),
     )
     jev_model: str = "jev-latest"
-    jev_interval_s: float = 1.0
+    jev_interval_s: float = 0.8
     jev_fall_threshold: float = 0.55
-    jev_aggression_threshold: float = 0.65
+    jev_aggression_threshold: float = 0.45
 
     # Ingestion & camera
     camera_id: str = "cam-0"

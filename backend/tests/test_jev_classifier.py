@@ -59,4 +59,10 @@ async def test_jev_classifier_enforces_person_count_and_parses_scores() -> None:
     assert res2.aggression_score == pytest.approx(0.90)
     assert "aggression" in seen_payloads[-1]["questions"]
 
+    # Brief occlusion to 1 person while 2+ were recently seen -> still checks aggression
+    res_occ = await classifier.classify(frame, person_count=1, allow_aggression_occlusion=True)
+    assert res_occ is not None
+    assert res_occ.aggression_score == pytest.approx(0.90)
+    assert "aggression" in seen_payloads[-1]["questions"]
+
     await classifier.close()
