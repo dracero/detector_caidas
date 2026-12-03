@@ -9,6 +9,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Literal
+from urllib.parse import urlparse
 
 import cv2
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -44,6 +45,14 @@ class ThresholdSettingsUpdate(BaseModel):
 class SourceSwitchRequest(BaseModel):
     mode: Literal["webcam", "youtube"]
     url: str | None = None
+
+
+def _validate_youtube_url(raw_url: str | None) -> str:
+    url = (raw_url or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="Invalid YouTube URL")
+    return url
 
 
 class EventBroadcaster:
@@ -162,6 +171,7 @@ class InferencePipeline:
         self._last_multi_person_ts = 0.0
         self._jev_in_flight = False
         self._last_jev_event_ts: dict[EventType, float] = {}
+        self._jev_aggression_streak = 0
         self.fps = 0.0
 
     def start(self) -> None:
@@ -295,10 +305,14 @@ class InferencePipeline:
             triggered: list[tuple[EventType, float]] = []
             if res.fall_score >= settings.jev_fall_threshold:
                 triggered.append(("FALL", res.fall_score))
-            if (
-                person_count >= 2 or allow_aggression_occlusion
-            ) and res.aggression_score >= settings.jev_aggression_threshold:
-                triggered.append(("AGGRESSION", res.aggression_score))
+
+            aggression_eligible = person_count >= 2 or allow_aggression_occlusion
+            if aggression_eligible and res.aggression_score >= settings.jev_aggression_threshold:
+                self._jev_aggression_streak += 1
+                if self._jev_aggression_streak >= 2:
+                    triggered.append(("AGGRESSION", res.aggression_score))
+            else:
+                self._jev_aggression_streak = 0
 
             for ev_type, conf in triggered:
                 last_ts = self._last_jev_event_ts.get(ev_type, 0.0)
@@ -339,6 +353,7 @@ class InferencePipeline:
         self._last_processed_id = -1
         self._last_person_seen_ts = 0.0
         self._last_multi_person_ts = 0.0
+        self._jev_aggression_streak = 0
         self.temporal_engine.reset_camera(self.camera_id)
 
     def stop(self) -> None:
@@ -450,12 +465,22 @@ def create_app(enable_hardware: bool = True) -> FastAPI:
     async def health() -> dict[str, object]:
         pipeline = getattr(app.state, "pipeline", None)
         capture_worker = getattr(app.state, "capture_worker", None)
+        source_status = (
+            getattr(
+                capture_worker.source,
+                "status",
+                "running" if capture_worker.running else "idle",
+            )
+            if capture_worker is not None
+            else "unavailable"
+        )
         return {
             "status": "ok",
             "camera_running": bool(capture_worker and capture_worker.running),
             "inference_fps": round(pipeline.fps, 1) if pipeline else 0.0,
             "source_mode": getattr(app.state, "source_mode", "webcam"),
             "source_title": getattr(app.state, "source_title", "Webcam"),
+            "source_status": source_status,
         }
 
     @app.post("/api/source")
@@ -467,9 +492,7 @@ def create_app(enable_hardware: bool = True) -> FastAPI:
 
         async with app.state.source_lock:
             if body.mode == "youtube":
-                url = (body.url or "").strip()
-                if not (url.startswith("http://") or url.startswith("https://")):
-                    raise HTTPException(status_code=400, detail="Invalid YouTube URL")
+                url = _validate_youtube_url(body.url)
                 new_source = YouTubeSource(camera_id=settings.camera_id, url=url)
             else:
                 new_source = WebcamSource(
@@ -483,6 +506,7 @@ def create_app(enable_hardware: bool = True) -> FastAPI:
             old_worker: CaptureWorker | None = getattr(app.state, "capture_worker", None)
             if old_worker is not None:
                 await asyncio.to_thread(old_worker.stop)
+                app.state.capture_worker = None
 
             ring_buffer.clear(settings.camera_id)
             pipeline.reset_state()
@@ -491,7 +515,10 @@ def create_app(enable_hardware: bool = True) -> FastAPI:
             try:
                 await asyncio.to_thread(new_worker.start)
             except Exception as exc:
+                await asyncio.to_thread(new_worker.stop)
                 app.state.capture_worker = None
+                app.state.source_mode = body.mode
+                app.state.source_title = getattr(new_source, "title", "Webcam")
                 raise HTTPException(
                     status_code=400, detail=f"Failed to open source: {exc}"
                 ) from exc

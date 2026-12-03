@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import platform
+import shutil
+import tempfile
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 import cv2
@@ -52,15 +55,21 @@ class WebcamSource:
         self.width = width
         self.height = height
         self.fps = fps
+        self.title = "Webcam"
+        self.status = "idle"
         self._cap: cv2.VideoCapture | None = None
+        self._temp_dir: Path | None = None
         self._frame_id = 0
 
     def start(self) -> None:
         backend = cv2.CAP_V4L2 if platform.system() == "Linux" else cv2.CAP_ANY
         cap = cv2.VideoCapture(self.device, backend)
         if not cap.isOpened() and backend != cv2.CAP_ANY:
+            cap.release()
             cap = cv2.VideoCapture(self.device)
         if not cap.isOpened():
+            cap.release()
+            self.status = "error"
             raise RuntimeError(f"Unable to open camera device: {self.device}")
 
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
@@ -69,6 +78,7 @@ class WebcamSource:
         cap.set(cv2.CAP_PROP_FPS, self.fps)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self._cap = cap
+        self.status = "running"
 
     def read(self) -> FramePacket | None:
         if self._cap is None:
@@ -88,68 +98,184 @@ class WebcamSource:
         if self._cap is not None:
             self._cap.release()
             self._cap = None
+        if self.status != "error":
+            self.status = "stopped"
+
+
+YOUTUBE_FORMAT = (
+    "bestvideo[ext=mp4][protocol=https][height<=720]/"
+    "bestvideo[protocol=https][height<=720]/"
+    "bestvideo[height<=720]/best[height<=720]/bestvideo/best"
+)
+
+
+def _pick_stream_url(info: dict) -> str | None:
+    """Resolve a direct video stream URL from a yt-dlp info dictionary."""
+    if info.get("entries"):
+        first = next((entry for entry in info["entries"] if entry), None)
+        if first is not None:
+            info = first
+
+    stream_url = info.get("url")
+    if stream_url:
+        return str(stream_url)
+
+    for key, reverse in (("requested_formats", False), ("formats", True)):
+        formats = info.get(key) or []
+        candidates = reversed(formats) if reverse else formats
+        video_url: str | None = None
+        fallback_url: str | None = None
+        for fmt in candidates:
+            url = fmt.get("url")
+            if not url:
+                continue
+            if fmt.get("vcodec") not in (None, "none"):
+                video_url = str(url)
+                break
+            if fallback_url is None:
+                fallback_url = str(url)
+        if video_url:
+            return video_url
+        if fallback_url:
+            return fallback_url
+    return None
 
 
 class YouTubeSource:
     """Streams a YouTube video URL at real-time 1x FPS via yt-dlp + OpenCV."""
 
-    def __init__(self, camera_id: str, url: str) -> None:
+    def __init__(
+        self,
+        camera_id: str,
+        url: str,
+        max_read_retries: int = 3,
+        retry_delay_s: float = 0.05,
+    ) -> None:
         self.camera_id = camera_id
         self.url = url
         self.title = url
+        self.status = "idle"
         self._cap: cv2.VideoCapture | None = None
+        self._temp_dir: Path | None = None
         self._frame_id = 0
         self._frame_interval = 1.0 / 30.0
         self._last_read_ts = 0.0
+        self._max_read_retries = max(0, max_read_retries)
+        self._retry_delay_s = max(0.0, retry_delay_s)
+        self._stop_requested = False
 
     def start(self) -> None:
+        self._stop_requested = False
+        self.status = "starting"
         ydl_opts = {
-            "format": "best[ext=mp4][height<=720]/best[height<=720]/best",
+            "format": YOUTUBE_FORMAT,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
         }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(self.url, download=False)
-            stream_url = info.get("url")
-            self.title = info.get("title") or self.url
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(self.url, download=False)
+        except Exception as exc:
+            self.status = "error"
+            raise RuntimeError(f"Failed to resolve YouTube stream: {exc}") from exc
+
+        if not info:
+            self.status = "error"
+            raise RuntimeError("No metadata returned for YouTube link")
+
+        if info.get("entries"):
+            first = next((entry for entry in info["entries"] if entry), None)
+            if first is None:
+                self.status = "error"
+                raise RuntimeError("No playable entries found for YouTube link")
+            info = first
+
+        stream_url = _pick_stream_url(info)
+        raw_title = info.get("title")
+        self.title = str(raw_title).strip() if raw_title and str(raw_title).strip() else self.url
         if not stream_url:
+            self.status = "error"
             raise RuntimeError("No playable stream URL found for YouTube link")
 
         cap = cv2.VideoCapture(stream_url)
         if not cap.isOpened():
-            raise RuntimeError("Unable to open resolved YouTube video stream")
+            cap.release()
+            # OpenCV ffmpeg TLS may fail on googlevideo URLs; download to temp file via yt-dlp
+            temp_dir = Path(tempfile.mkdtemp(prefix="pose_yt_"))
+            self._temp_dir = temp_dir
+            dl_opts = {
+                **ydl_opts,
+                "outtmpl": str(temp_dir / "%(id)s.%(ext)s"),
+            }
+            try:
+                with yt_dlp.YoutubeDL(dl_opts) as ydl:
+                    dl_info = ydl.extract_info(self.url, download=True)
+                    local_path = ydl.prepare_filename(dl_info)
+            except Exception as exc:
+                self._cleanup_temp()
+                self.status = "error"
+                raise RuntimeError(f"Failed to download YouTube stream: {exc}") from exc
+
+            cap = cv2.VideoCapture(local_path)
+            if not cap.isOpened():
+                cap.release()
+                self._cleanup_temp()
+                self.status = "error"
+                raise RuntimeError("Unable to open resolved YouTube video stream")
 
         fps = cap.get(cv2.CAP_PROP_FPS)
         if fps and 5.0 <= fps <= 60.0:
             self._frame_interval = 1.0 / float(fps)
         self._cap = cap
         self._last_read_ts = time.time()
+        self.status = "running"
 
     def read(self) -> FramePacket | None:
-        if self._cap is None:
+        if self._cap is None or self._stop_requested or self.status in ("eof", "stopped", "error"):
             return None
+
         now = time.time()
         elapsed = now - self._last_read_ts
         if elapsed < self._frame_interval:
             time.sleep(self._frame_interval - elapsed)
         self._last_read_ts = time.time()
 
-        ok, frame = self._cap.read()
-        if not ok or frame is None:
-            return None
-        self._frame_id += 1
-        return FramePacket(
-            camera_id=self.camera_id,
-            frame_id=self._frame_id,
-            timestamp=time.time(),
-            frame_bgr=frame,
-        )
+        attempts = 1 + self._max_read_retries
+        for attempt in range(attempts):
+            if self._cap is None or self._stop_requested:
+                return None
+            ok, frame = self._cap.read()
+            if ok and frame is not None:
+                self.status = "running"
+                self._frame_id += 1
+                return FramePacket(
+                    camera_id=self.camera_id,
+                    frame_id=self._frame_id,
+                    timestamp=time.time(),
+                    frame_bgr=frame,
+                )
+            if attempt < attempts - 1:
+                self.status = "retrying"
+                if self._retry_delay_s > 0:
+                    time.sleep(self._retry_delay_s)
+
+        self.status = "eof"
+        return None
+
+    def _cleanup_temp(self) -> None:
+        if self._temp_dir is not None:
+            shutil.rmtree(self._temp_dir, ignore_errors=True)
+            self._temp_dir = None
 
     def stop(self) -> None:
+        self._stop_requested = True
         if self._cap is not None:
             self._cap.release()
             self._cap = None
+        self._cleanup_temp()
+        if self.status != "error":
+            self.status = "stopped"
 
 
 class RingBuffer:
@@ -228,6 +354,9 @@ class CaptureWorker:
             if packet is not None:
                 self.ring_buffer.push(packet)
             else:
+                if getattr(self.source, "status", None) == "eof":
+                    self.running = False
+                    break
                 time.sleep(0.005)
 
     def stop(self) -> None:

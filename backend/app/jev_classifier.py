@@ -97,10 +97,11 @@ class JevClassifier:
                 "type": "noul",
                 "instructions": (
                     "This 2x2 grid shows 4 sequential frames in time (T1 to T4). "
-                    "Are two people engaged in physical aggression, fighting, hitting, punching, "
-                    "slapping, pushing, grabbing, wrestling, or making aggressive/threatening "
-                    "striking motions toward each other? Answer true even for brief or "
-                    "simulated strikes/shoves. Answer false only if they are clearly calm."
+                    "Is there an ACTUAL physical fight or violent assault occurring between people "
+                    "(active punching, kicking, slapping, violent shoving, or grappling)? "
+                    "Answer false if people are merely standing in a crowd, walking close "
+                    "together, talking, gesturing normally, or if there is no clear physical "
+                    "violence."
                 ),
             }
 

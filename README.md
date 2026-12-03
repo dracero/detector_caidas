@@ -1,3 +1,4 @@
+
 # Monitor Local 4K de Caídas y Agresiones para Adultos Mayores
 
 Aplicación full-stack local orientada al monitoreo de adultos mayores mediante webcam 4K (ubicada a la altura de los hombros) y GPU dedicada. Combina **RF-DETR Keypoint** en local con **TypeSafe Jev (`jev-latest`)** para clasificar caídas y agresiones físicas, transmitiendo el video anotado por **WebRTC** hacia un dashboard en **Astro.js** y registrando los eventos y sus horarios en **SQLite** (sin almacenar imágenes en disco).
