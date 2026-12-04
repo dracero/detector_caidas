@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import threading
 
 import cv2
@@ -60,7 +59,6 @@ class AnnotatedVideoTrack(VideoStreamTrack):
 
     async def recv(self) -> VideoFrame:
         pts, time_base = await self.next_timestamp()
-        await asyncio.sleep(self._frame_interval * 0.25)
         bgr = self._holder.get()
         frame = VideoFrame.from_ndarray(bgr, format="bgr24")
         frame.pts = pts

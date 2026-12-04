@@ -1,9 +1,14 @@
-"""Unit tests for dt-based TemporalEventEngine (30 FPS and 12 FPS)."""
+"""Unit tests for dt-based TemporalEventEngine (30 FPS and 12 FPS), PoseEngine helpers, & config."""
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
+
 import numpy as np
 
+from app.config import Settings
+from app.pose_engine import PoseEngine, _nms_detections, _resolve_model_resolution
 from app.temporal_engine import (
     LEFT_ANKLE,
     LEFT_ELBOW,
@@ -194,3 +199,280 @@ def test_single_person_never_triggers_aggression() -> None:
         events.extend(evs)
 
     assert not any(e.event_type == "AGGRESSION" for e in events)
+
+
+def test_short_impulse_shove_with_recoil_and_brief_occlusion() -> None:
+    """Brief ~0.4s two-handed shove + victim recoil survives 1-2 frame occlusion and triggers."""
+    engine = TemporalEventEngine(confirmation_window_s=0.8)
+    dt = 1.0 / 25.0
+    t = 600.0
+    events = []
+
+    # Stand facing each other calmly for 0.4s
+    for fid in range(1, 11):
+        t += dt
+        p1 = _make_pose(cx=0.42, shoulder_y=0.22, hip_y=0.48, ankle_y=0.76, wrist_offset_x=0.05)
+        p2 = _make_pose(cx=0.58, shoulder_y=0.22, hip_y=0.48, ankle_y=0.76, wrist_offset_x=0.05)
+        _, evs = engine.process_frame("cam-0", fid, t, [p1, p2])
+        events.extend(evs)
+    assert events == []
+
+    # Rapid two-handed shove forward (6 frames = 0.24s) with wrist driving into victim's chest
+    for step in range(1, 7):
+        t += dt
+        fid = 10 + step
+        p1 = _make_pose(cx=0.43, shoulder_y=0.22, hip_y=0.48, ankle_y=0.76, wrist_offset_x=0.05)
+        # Drive both wrists rapidly toward victim's upper chest (~2.4 body_heights/s)
+        reach_x = 0.46 + step * 0.042
+        reach_y = 0.48 - step * 0.035
+        p1.keypoints_xy[RIGHT_WRIST] = [reach_x, reach_y]
+        p1.keypoints_xy[LEFT_WRIST] = [reach_x - 0.02, reach_y + 0.02]
+        p2_cx = 0.58 + step * 0.022
+        p2 = _make_pose(cx=p2_cx, shoulder_y=0.22, hip_y=0.48, ankle_y=0.76, wrist_offset_x=0.05)
+        # Simulate 1-frame occlusion drop of victim right mid-shove (step == 4)
+        dets = [p1] if step == 4 else [p1, p2]
+        _, evs = engine.process_frame("cam-0", fid, t, dets)
+        events.extend(evs)
+
+    # Victim recoils sharply backward over next 6 frames (0.24s)
+    for step in range(1, 7):
+        t += dt
+        fid = 20 + step
+        p1 = _make_pose(cx=0.42, shoulder_y=0.22, hip_y=0.48, ankle_y=0.76, wrist_offset_x=0.08)
+        p2 = _make_pose(
+            cx=0.68 + step * 0.035,
+            shoulder_y=0.24,
+            hip_y=0.50,
+            ankle_y=0.76,
+            wrist_offset_x=0.08,
+        )
+        _, evs = engine.process_frame("cam-0", fid, t, [p1, p2])
+        events.extend(evs)
+
+    assert any(e.event_type == "AGGRESSION" for e in events)
+    assert engine.has_active_aggression_hint("cam-0", now_ts=t)
+
+
+def test_duplicate_boxes_jitter_and_walking_crowd_no_false_positive() -> None:
+    """Duplicate boxes, 25fps micro-jitter, L/R swaps, and walking crowds must not false-trigger."""
+    engine = TemporalEventEngine(confirmation_window_s=0.8)
+    dt = 1.0 / 25.0
+    t = 700.0
+    rng = np.random.default_rng(42)
+    events = []
+
+    for fid in range(1, 60):
+        t += dt
+        # Two pedestrians walking past each other slowly with realistic micro-jitter + L/R flip
+        p1 = _make_pose(
+            cx=0.30 + fid * 0.005,
+            shoulder_y=0.28,
+            hip_y=0.52,
+            ankle_y=0.78,
+            bbox_w=0.12,
+            bbox_h=0.48,
+        )
+        p2 = _make_pose(
+            cx=0.65 - fid * 0.005,
+            shoulder_y=0.28,
+            hip_y=0.52,
+            ankle_y=0.78,
+            bbox_w=0.12,
+            bbox_h=0.48,
+        )
+        # Add realistic keypoint jitter + walking ankle swing
+        p1.keypoints_xy += rng.normal(0.0, 0.004, size=p1.keypoints_xy.shape).astype(np.float32)
+        p2.keypoints_xy += rng.normal(0.0, 0.004, size=p2.keypoints_xy.shape).astype(np.float32)
+        p1.keypoints_xy[LEFT_ANKLE, 0] += 0.025 * np.sin(fid * 0.6)
+        p1.keypoints_xy[RIGHT_ANKLE, 0] -= 0.025 * np.sin(fid * 0.6)
+        # Periodic left/right wrist chirality flip on p2
+        if fid % 5 == 0:
+            lw = p2.keypoints_xy[LEFT_WRIST].copy()
+            p2.keypoints_xy[LEFT_WRIST] = p2.keypoints_xy[RIGHT_WRIST]
+            p2.keypoints_xy[RIGHT_WRIST] = lw
+
+        # Also inject a nested duplicate upper-body box of p1 with lower confidence
+        p1_dup = PoseDetection(
+            bbox_xyxy=np.array(
+                [p1.bbox_xyxy[0], p1.bbox_xyxy[1], p1.bbox_xyxy[2], p1.bbox_xyxy[1] + 0.28],
+                dtype=np.float32,
+            ),
+            confidence=0.35,
+            keypoints_xy=p1.keypoints_xy.copy(),
+            keypoint_conf=p1.keypoint_conf.copy(),
+        )
+
+        _, evs = engine.process_frame("cam-0", fid, t, [p1, p1_dup, p2])
+        events.extend(evs)
+
+    assert events == []
+
+
+def test_cropped_upright_portrait_not_flagged_as_fall() -> None:
+    """An upright person whose legs are occluded (e.g. behind TV banner/desk) is NOT a fall."""
+    engine = TemporalEventEngine(confirmation_window_s=0.8)
+    dt = 1.0 / 25.0
+    t = 800.0
+    events = []
+
+    for fid in range(1, 40):
+        t += dt
+        pose = _make_pose(
+            cx=0.45,
+            shoulder_y=0.67,
+            hip_y=0.85,
+            ankle_y=0.95,
+            lower_conf=0.0,
+            bbox_w=0.35,
+            bbox_h=0.46,
+        )
+        # Close-up portrait bbox starts high (y1=0.29) with head visible near y=0.38
+        pose.bbox_xyxy = np.array([0.28, 0.29, 0.63, 0.75], dtype=np.float32)
+        pose.keypoints_xy[NOSE] = [0.45, 0.38]
+        # Slight camera bob produces dy_dt > 0.25 on one frame
+        if fid == 5:
+            pose.keypoints_xy[LEFT_SHOULDER, 1] += 0.03
+            pose.keypoints_xy[RIGHT_SHOULDER, 1] += 0.03
+        _, evs = engine.process_frame("cam-0", fid, t, [pose])
+        events.extend(evs)
+
+    assert not any(e.event_type == "FALL" for e in events)
+
+
+def test_pose_engine_nms_real_confidences_and_nan_safety() -> None:
+    """PoseEngine extracts real KeyPoints confidences, filters background, and applies NMS."""
+    assert _resolve_model_resolution(672, "cpu") == 672
+    assert _resolve_model_resolution(680, "cpu") % 24 == 0
+    assert _resolve_model_resolution(0, "cpu") == 576
+
+    p_main = _make_pose(cx=0.50, shoulder_y=0.25, hip_y=0.50, ankle_y=0.80)
+    p_main.confidence = 0.82
+    p_dup_iou = _make_pose(cx=0.505, shoulder_y=0.25, hip_y=0.50, ankle_y=0.80)
+    p_dup_iou.confidence = 0.45
+    p_dup_nested = PoseDetection(
+        bbox_xyxy=np.array(
+            [p_main.bbox_xyxy[0], p_main.bbox_xyxy[1], p_main.bbox_xyxy[2], 0.50],
+            dtype=np.float32,
+        ),
+        confidence=0.40,
+        keypoints_xy=p_main.keypoints_xy.copy(),
+        keypoint_conf=p_main.keypoint_conf.copy(),
+    )
+    p_other = _make_pose(cx=0.62, shoulder_y=0.28, hip_y=0.53, ankle_y=0.82)
+    p_other.confidence = 0.68
+
+    kept = _nms_detections([p_dup_iou, p_main, p_dup_nested, p_other], iou_threshold=0.65)
+    assert len(kept) == 2
+    assert kept[0].confidence == 0.82
+    assert kept[1].confidence == 0.68
+
+    # Verify PoseEngine.infer reads real keypoint/detection confidence & drops __background__
+    fake_engine = object.__new__(PoseEngine)
+    fake_engine.inference_size = 1280
+    fake_engine.confidence_threshold = 0.25
+    fake_engine.nms_iou_threshold = 0.65
+
+    xy = np.full((2, 17, 2), 100.0, dtype=np.float32)
+    kp_conf = np.full((2, 17), 0.77, dtype=np.float32)
+    kp_conf[0, 0] = np.nan  # ensure NaN is sanitized to 0.0
+    fake_out = SimpleNamespace(
+        xy=xy,
+        keypoint_confidence=kp_conf,
+        detection_confidence=np.array([0.81, 0.90], dtype=np.float32),
+        class_id=np.array([1, 0], dtype=int),  # legacy [0, 17]: 1=person, 0=__background__
+        data={
+            "xyxy": np.array([[50, 40, 200, 320], [50, 40, 200, 320]], dtype=np.float32),
+            "class_name": np.array(["person", "__background__"], dtype=object),
+        },
+        __len__=lambda self=None: 2,
+    )
+
+    class _FakeKps:
+        def __init__(self, ns: SimpleNamespace) -> None:
+            self.__dict__.update(ns.__dict__)
+
+        def __len__(self) -> int:
+            return 2
+
+    class _FakePredictor:
+        def predict(self, _rgb, threshold=0.25, include_source_image=False):
+            assert threshold == 0.25
+            assert include_source_image is False
+            return _FakeKps(fake_out)
+
+    fake_engine._predictor = _FakePredictor()
+    dets = fake_engine.infer(np.zeros((720, 1280, 3), dtype=np.uint8))
+    assert len(dets) == 1
+    assert np.isclose(dets[0].confidence, 0.81)
+    assert np.all(np.isfinite(dets[0].keypoint_conf))
+    assert dets[0].keypoint_conf[0] == 0.0
+    assert np.isclose(dets[0].keypoint_conf[5], 0.77)
+
+
+def test_config_rtx3060_defaults_and_anchored_env_file() -> None:
+    """Verify RTX 3060 defaults and anchored backend/.env lookup."""
+    cfg = Settings(typesafe_api_key="")
+    assert cfg.inference_size == 1280
+    assert cfg.model_resolution == 0
+    assert cfg.use_fp16 is True
+    assert cfg.nms_iou_threshold == 0.65
+    assert cfg.confidence_threshold == 0.25
+    assert cfg.jev_aggression_threshold == 0.72
+    assert cfg.jev_high_conf_aggression_threshold == 0.85
+    assert cfg.local_vision_enabled is True
+    assert cfg.local_vision_model == ""
+
+    env_files = Settings.model_config["env_file"]
+    expected_abs = str(Path(__file__).resolve().parent.parent / ".env")
+    assert expected_abs in env_files
+
+
+def test_chyron_occluded_standing_and_distant_pedestrians_no_false_positives() -> None:
+    """Lower-third banner occlusion & distant background walkers must not false-trigger."""
+    engine = TemporalEventEngine(confirmation_window_s=0.8)
+    dt = 1.0 / 25.0
+    t = 900.0
+    events = []
+
+    for fid in range(1, 50):
+        t += dt
+        # Standing person occluded below y=0.75 by TV chyron (narrow vertical box)
+        chyron_person = _make_pose(
+            cx=0.20,
+            shoulder_y=0.66,
+            hip_y=0.84,
+            ankle_y=0.95,
+            lower_conf=0.0,
+            bbox_w=0.11,
+            bbox_h=0.23,
+        )
+        chyron_person.bbox_xyxy = np.array([0.14, 0.52, 0.25, 0.75], dtype=np.float32)
+        chyron_person.keypoints_xy[NOSE] = [0.20, 0.56]
+        if fid == 4:
+            chyron_person.keypoints_xy[LEFT_SHOULDER, 1] += 0.02
+            chyron_person.keypoints_xy[RIGHT_SHOULDER, 1] += 0.02
+
+        # Two distant background pedestrians (body_scale < 0.20) passing each other
+        bg1 = _make_pose(
+            cx=0.50 + fid * 0.002,
+            shoulder_y=0.31,
+            hip_y=0.38,
+            ankle_y=0.45,
+            wrist_offset_x=0.04 if fid % 2 == 0 else 0.01,
+            bbox_w=0.05,
+            bbox_h=0.16,
+        )
+        bg2 = _make_pose(
+            cx=0.56 - fid * 0.002,
+            shoulder_y=0.31,
+            hip_y=0.38,
+            ankle_y=0.45,
+            wrist_offset_x=0.04 if fid % 2 == 1 else 0.01,
+            bbox_w=0.05,
+            bbox_h=0.16,
+        )
+
+        _, evs = engine.process_frame("cam-0", fid, t, [chyron_person, bg1, bg2])
+        events.extend(evs)
+
+    assert events == []

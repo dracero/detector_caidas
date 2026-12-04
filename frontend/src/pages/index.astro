@@ -17,6 +17,7 @@ const backendUrl = import.meta.env.PUBLIC_BACKEND_URL ?? "http://127.0.0.1:8000"
         --muted: #94a3b8;
         --fall: #ef4444;
         --aggression: #f97316;
+        --warn: #f59e0b;
         --ok: #22c55e;
       }
       * {
@@ -51,6 +52,7 @@ const backendUrl = import.meta.env.PUBLIC_BACKEND_URL ?? "http://127.0.0.1:8000"
       }
       .status-group {
         display: flex;
+        flex-wrap: wrap;
         gap: 0.5rem;
       }
       .pill {
@@ -64,6 +66,36 @@ const backendUrl = import.meta.env.PUBLIC_BACKEND_URL ?? "http://127.0.0.1:8000"
       .pill.connected {
         color: var(--ok);
         border-color: var(--ok);
+      }
+      .pill.warning {
+        color: #fde68a;
+        border-color: var(--warn);
+        background: rgba(245, 158, 11, 0.14);
+      }
+      .pill.error {
+        color: #fca5a5;
+        border-color: var(--fall);
+        background: rgba(239, 68, 68, 0.14);
+      }
+      .classifier-warning {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.65rem;
+        padding: 0.7rem 0.95rem;
+        border-radius: 0.65rem;
+        border: 1px solid var(--warn);
+        background: rgba(245, 158, 11, 0.14);
+        color: #fde68a;
+        font-size: 0.875rem;
+        line-height: 1.4;
+      }
+      .classifier-warning[hidden] {
+        display: none;
+      }
+      .classifier-warning-icon {
+        font-size: 1rem;
+        line-height: 1.25;
+        flex-shrink: 0;
       }
       .video-card {
         background: #000;
@@ -97,25 +129,40 @@ const backendUrl = import.meta.env.PUBLIC_BACKEND_URL ?? "http://127.0.0.1:8000"
         padding-bottom: 0.75rem;
         border-bottom: 1px solid var(--border);
       }
+      .active-bar.alert-pulse {
+        animation: alertPulse 0.9s ease-out;
+      }
+      @keyframes alertPulse {
+        0% {
+          background: rgba(249, 115, 22, 0.22);
+          border-radius: 0.5rem;
+        }
+        100% {
+          background: transparent;
+        }
+      }
       .event-header {
         display: flex;
         align-items: center;
         gap: 0.75rem;
         flex-wrap: wrap;
       }
-      .badge {
+      .badge,
+      tbody :global(.badge) {
         font-size: 0.85rem;
         font-weight: 700;
         padding: 0.25rem 0.65rem;
         border-radius: 0.375rem;
         text-transform: uppercase;
       }
-      .badge.fall {
+      .badge.fall,
+      tbody :global(.badge.fall) {
         background: rgba(239, 68, 68, 0.2);
         color: var(--fall);
         border: 1px solid var(--fall);
       }
-      .badge.aggression {
+      .badge.aggression,
+      tbody :global(.badge.aggression) {
         background: rgba(249, 115, 22, 0.2);
         color: var(--aggression);
         border: 1px solid var(--aggression);
@@ -300,6 +347,11 @@ const backendUrl = import.meta.env.PUBLIC_BACKEND_URL ?? "http://127.0.0.1:8000"
         border-color: var(--ok);
         background: rgba(34, 197, 94, 0.1);
       }
+      .source-feedback.info {
+        color: #fde68a;
+        border-color: var(--warn);
+        background: rgba(245, 158, 11, 0.1);
+      }
       @keyframes spin {
         to {
           transform: rotate(360deg);
@@ -311,7 +363,7 @@ const backendUrl = import.meta.env.PUBLIC_BACKEND_URL ?? "http://127.0.0.1:8000"
         font-size: 0.875rem;
       }
       th,
-      td {
+      tbody :global(td) {
         text-align: left;
         padding: 0.55rem 0.65rem;
         border-bottom: 1px solid var(--border);
@@ -322,11 +374,14 @@ const backendUrl = import.meta.env.PUBLIC_BACKEND_URL ?? "http://127.0.0.1:8000"
         font-size: 0.8rem;
         text-transform: uppercase;
       }
-      tbody tr {
+      tbody :global(tr) {
         cursor: pointer;
       }
-      tbody tr:hover {
+      tbody :global(tr:hover) {
         background: rgba(15, 23, 42, 0.55);
+      }
+      tbody :global(tr.selected) {
+        background: rgba(37, 99, 235, 0.18);
       }
     </style>
   </head>
@@ -335,11 +390,23 @@ const backendUrl = import.meta.env.PUBLIC_BACKEND_URL ?? "http://127.0.0.1:8000"
       <header>
         <h1>Monitor Local 4K — Caídas y Agresiones</h1>
         <div class="status-group">
+          <span id="classifier-status" class="pill">Detector: —</span>
           <span id="source-status" class="pill">Fuente: Cámara en vivo</span>
           <span id="webrtc-status" class="pill">WebRTC: Conectando...</span>
           <span id="ws-status" class="pill">Eventos WS: Conectando...</span>
         </div>
       </header>
+
+      <div
+        id="classifier-warning"
+        class="classifier-warning"
+        hidden
+        role="alert"
+        aria-live="assertive"
+      >
+        <span class="classifier-warning-icon" aria-hidden="true">⚠</span>
+        <span id="classifier-warning-text"></span>
+      </div>
 
       <section class="source-panel" aria-label="Selector de fuente de video">
         <div class="source-header">
@@ -398,7 +465,7 @@ const backendUrl = import.meta.env.PUBLIC_BACKEND_URL ?? "http://127.0.0.1:8000"
           </div>
         </div>
 
-        <div class="active-bar">
+        <div id="active-bar" class="active-bar">
           <div class="event-header">
             <span id="event-badge" class="badge idle">Sin eventos activos</span>
             <span id="event-meta" class="meta">Esperando detecciones confirmadas...</span>

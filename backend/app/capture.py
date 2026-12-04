@@ -315,20 +315,85 @@ class RingBuffer:
             self._buffers.pop(camera_id, None)
 
     def get_sequence(
-        self, camera_id: str, offsets_s: tuple[float, ...] = (0.9, 0.6, 0.3, 0.0)
+        self,
+        camera_id: str,
+        offsets_s: tuple[float, ...] = (0.9, 0.6, 0.3, 0.0),
+        *,
+        since_ts: float | None = None,
+        max_window_s: float = 1.2,
+        num_frames: int = 4,
     ) -> list[np.ndarray]:
-        """Return frames closest to (latest_ts - offset) for temporal classification."""
+        """Return distinct chronological frames covering the requested temporal window.
+
+        When ``since_ts`` is provided, samples ``num_frames`` evenly spaced frames across
+        ``[max(since_ts, latest_ts - max_window_s) .. latest_ts]`` to eliminate RTT blind
+        gaps while capping the span at ``max_window_s``. Never duplicates identical frames
+        when the buffer is fresher than the requested window.
+        """
         with self._lock:
             buf = self._buffers.get(camera_id)
             if not buf:
                 return []
-            latest_ts = buf[-1].timestamp
-            frames: list[np.ndarray] = []
-            for off in offsets_s:
-                target_ts = latest_ts - off
-                closest = min(buf, key=lambda p: abs(p.timestamp - target_ts))
-                frames.append(closest.frame_bgr.copy())
-            return frames
+
+            packets = list(buf)
+            latest_ts = packets[-1].timestamp
+
+            if since_ts is not None:
+                k = max(1, int(num_frames))
+                window_start = (
+                    max(since_ts, latest_ts - max_window_s)
+                    if since_ts > 0.0
+                    else latest_ts - max_window_s
+                )
+                window_start = min(window_start, latest_ts)
+                candidates = [p for p in packets if p.timestamp >= window_start]
+                if len(candidates) < k and len(packets) > len(candidates):
+                    # Ensure enough temporal context within max_window_s (or tail of fresh buffer)
+                    recent = [p for p in packets if p.timestamp >= latest_ts - max_window_s]
+                    if len(recent) >= k:
+                        candidates = recent[-k:]
+                    elif len(recent) > len(candidates):
+                        candidates = recent
+                    else:
+                        candidates = packets[-min(k, len(packets)) :]
+
+                if len(candidates) <= k:
+                    return [p.frame_bgr.copy() for p in candidates]
+
+                start_ts = candidates[0].timestamp
+                end_ts = candidates[-1].timestamp
+                if k == 1:
+                    return [candidates[-1].frame_bgr.copy()]
+                targets = [start_ts + (end_ts - start_ts) * (i / (k - 1)) for i in range(k)]
+            else:
+                k = len(offsets_s)
+                if k == 0:
+                    return []
+                candidates = packets
+                if len(candidates) <= k:
+                    return [p.frame_bgr.copy() for p in candidates]
+
+                max_off = max(offsets_s)
+                available_span = latest_ts - candidates[0].timestamp
+                if available_span < max_off and k > 1:
+                    start_ts = candidates[0].timestamp
+                    targets = [
+                        start_ts + (latest_ts - start_ts) * (i / (k - 1)) for i in range(k)
+                    ]
+                else:
+                    targets = [latest_ts - off for off in offsets_s]
+
+            n_cand = len(candidates)
+            chosen_indices: list[int] = []
+            for i, target_ts in enumerate(targets):
+                lo = (chosen_indices[-1] + 1) if chosen_indices else 0
+                hi = n_cand - (k - i)
+                best_idx = min(
+                    range(lo, hi + 1),
+                    key=lambda idx: abs(candidates[idx].timestamp - target_ts),
+                )
+                chosen_indices.append(best_idx)
+            return [candidates[idx].frame_bgr.copy() for idx in chosen_indices]
 
 
 class CaptureWorker:

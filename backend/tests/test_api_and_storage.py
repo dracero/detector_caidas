@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import time
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from app import capture as capture_mod
 from app import server as server_mod
 from app.capture import YOUTUBE_FORMAT, FramePacket, RingBuffer, YouTubeSource
 from app.config import settings
-from app.server import create_app
+from app.jev_classifier import JevClassification
+from app.server import InferencePipeline, _draw_annotations, create_app
+from app.temporal_engine import PoseDetection
 
 
 def test_ring_buffer_stores_and_retrieves_frame() -> None:
@@ -32,7 +36,10 @@ def test_api_events_lifecycle_without_saving_images(tmp_path, monkeypatch) -> No
     with TestClient(app) as client:
         res_health = client.get("/api/health")
         assert res_health.status_code == 200
-        assert res_health.json()["status"] == "ok"
+        health_body = res_health.json()
+        assert health_body["status"] == "ok"
+        assert health_body["classifier_mode"] == "kinematic"
+        assert health_body["classifier_warning"] is None
 
         store = app.state.event_store
         asyncio.get_event_loop().run_until_complete(
@@ -65,6 +72,8 @@ class _FakePipeline:
     def __init__(self) -> None:
         self.fps = 29.9
         self.reset_calls = 0
+        self.classifier_mode = "jev_fallback_local"
+        self.classifier_warning = "TypeSafe API key inválida (401) — usando detector local"
 
     def reset_state(self) -> None:
         self.reset_calls += 1
@@ -299,3 +308,118 @@ def test_api_source_validation_and_switching(tmp_path, monkeypatch) -> None:
         health_fail = client.get("/api/health").json()
         assert health_fail["camera_running"] is False
         assert health_fail["source_status"] == "unavailable"
+        assert health_fail["classifier_mode"] == "jev_fallback_local"
+        assert health_fail["classifier_warning"] == pipeline.classifier_warning
+
+
+def test_ring_buffer_get_sequence_since_ts_and_no_duplicates() -> None:
+    buf = RingBuffer(max_frames=100)
+    # 1) Fresh buffer (< 0.9s span): 6 frames must produce 4 distinct frames (no duplicates)
+    for i in range(6):
+        frame = np.full((20, 20, 3), i * 30, dtype=np.uint8)
+        buf.push(
+            FramePacket(camera_id="cam-0", frame_id=i, timestamp=10.0 + i * 0.04, frame_bgr=frame)
+        )
+
+    seq_fresh = buf.get_sequence("cam-0")
+    assert len(seq_fresh) == 4
+    vals_fresh = [int(f[0, 0, 0]) for f in seq_fresh]
+    assert len(set(vals_fresh)) == 4
+    assert vals_fresh == sorted(vals_fresh)
+
+    # 2) Larger buffer (2.0s span): since_ts eliminates RTT blind gaps and max_window_s caps span
+    buf.clear("cam-0")
+    for i in range(40):
+        frame = np.full((20, 20, 3), i, dtype=np.uint8)
+        buf.push(
+            FramePacket(camera_id="cam-0", frame_id=i, timestamp=10.0 + i * 0.05, frame_bgr=frame)
+        )
+    # latest_ts = 11.95; since_ts = 11.0 -> window [11.0 .. 11.95] (frame ids 20 .. 39)
+    seq_rtt = buf.get_sequence("cam-0", since_ts=11.0, max_window_s=1.2)
+    assert len(seq_rtt) == 4
+    vals_rtt = [int(f[0, 0, 0]) for f in seq_rtt]
+    assert vals_rtt[0] >= 20
+    assert vals_rtt[-1] == 39
+    assert len(set(vals_rtt)) == 4
+
+    # Long idle gap (since_ts=5.0) clamps to [11.95 - 1.2 = 10.75 .. 11.95] (frame id >= 15)
+    seq_clamped = buf.get_sequence("cam-0", since_ts=5.0, max_window_s=1.2)
+    vals_clamped = [int(f[0, 0, 0]) for f in seq_clamped]
+    assert vals_clamped[0] >= 15
+    assert vals_clamped[-1] == 39
+    assert len(set(vals_clamped)) == 4
+
+
+def test_draw_annotations_letterboxes_vertical_frame_and_transforms_coords() -> None:
+    # Vertical 9:16 frame (720w x 1280h) into 1280x720 -> new_w=405, new_h=720, pad_x=437
+    vertical = np.full((1280, 720, 3), 240, dtype=np.uint8)
+    kps = np.zeros((17, 2), dtype=np.float32)
+    confs = np.zeros(17, dtype=np.float32)
+    kps[0] = [0.5, 0.5]
+    confs[0] = 0.95
+    det = PoseDetection(
+        bbox_xyxy=np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float32),
+        confidence=0.95,
+        keypoints_xy=kps,
+        keypoint_conf=confs,
+    )
+
+    out = _draw_annotations(vertical, [(7, det)], active_alert=None, target_size=(1280, 720))
+    assert out.shape == (720, 1280, 3)
+    # Left & right letterbox bars must stay pure black
+    assert np.all(out[360, 10] == 0)
+    assert np.all(out[360, 1270] == 0)
+    # Center keypoint maps to (437 + round(0.5 * 405), 360) = (639 or 640, 360) in yellow BGR
+    assert tuple(int(c) for c in out[360, 639]) == (255, 220, 0) or tuple(
+        int(c) for c in out[360, 640]
+    ) == (255, 220, 0)
+    # Bbox green border sits at letterboxed left edge (~437), not stretched to x=0
+    assert tuple(int(c) for c in out[360, 437]) == (0, 220, 120)
+
+
+@pytest.mark.asyncio
+async def test_eof_flush_triggers_single_final_vision_check() -> None:
+    buf = RingBuffer(max_frames=10)
+    frame = np.zeros((40, 60, 3), dtype=np.uint8)
+    pkt = FramePacket(camera_id="cam-0", frame_id=5, timestamp=50.5, frame_bgr=frame)
+    buf.push(pkt)
+
+    fake_jev = MagicMock()
+    fake_jev.classify = AsyncMock(
+        return_value=JevClassification(fall_score=0.0, aggression_score=0.91)
+    )
+    event_store = MagicMock()
+    event_store.create_event = AsyncMock(return_value={"event_type": "AGGRESSION"})
+    broadcaster = MagicMock()
+    broadcaster.broadcast_json = AsyncMock()
+    broadcaster.broadcast = AsyncMock()
+
+    loop = asyncio.get_running_loop()
+    pipeline = InferencePipeline(
+        ring_buffer=buf,
+        pose_engine=MagicMock(),
+        temporal_engine=MagicMock(),
+        event_store=event_store,
+        broadcaster=broadcaster,
+        frame_holder=MagicMock(),
+        loop=loop,
+        camera_id="cam-0",
+        jev_classifier=fake_jev,
+        source_status_fn=lambda: "eof",
+    )
+    now = time.time()
+    pipeline._last_vision_sample_ts = 50.0
+    pipeline._last_person_seen_ts = now
+    pipeline._last_multi_person_ts = now
+    pipeline._last_person_count = 2
+
+    # First EOF check schedules final visual classification
+    pipeline._maybe_flush_eof(pkt, now)
+    await asyncio.sleep(0.05)
+    assert fake_jev.classify.await_count == 1
+    assert event_store.create_event.await_count == 1
+
+    # Second EOF check on same frame is a no-op
+    pipeline._maybe_flush_eof(pkt, now + 0.1)
+    await asyncio.sleep(0.05)
+    assert fake_jev.classify.await_count == 1

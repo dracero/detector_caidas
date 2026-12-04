@@ -11,7 +11,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_prefix="POSE_",
-        env_file=(".env", "backend/.env"),
+        env_file=(".env", "backend/.env", str(Path(__file__).resolve().parent.parent / ".env")),
         extra="ignore",
     )
 
@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     jev_interval_s: float = 0.8
     jev_fall_threshold: float = 0.55
     jev_aggression_threshold: float = 0.72
+    jev_high_conf_aggression_threshold: float = 0.85
+
+    # Local GPU visual fallback classifier (RTX 3060+ VRAM)
+    local_vision_enabled: bool = True
+    local_vision_model: str = ""
 
     # Ingestion & camera
     camera_id: str = "cam-0"
@@ -34,8 +39,11 @@ class Settings(BaseSettings):
     ring_buffer_seconds: float = 10.0
 
     # Pose inference
-    inference_size: int = 448
-    confidence_threshold: float = 0.35
+    inference_size: int = 1280
+    model_resolution: int = 0  # 0 = auto (672 on >=8 GB CUDA GPU, else 576); divisible by 24
+    use_fp16: bool = True
+    nms_iou_threshold: float = 0.65
+    confidence_threshold: float = 0.25
     device: str = "auto"
 
     # Temporal event engine (normalized coordinates / real dt seconds)

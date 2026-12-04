@@ -1,11 +1,27 @@
 export type SourceMode = "webcam" | "youtube";
 
+export type PillTone = "neutral" | "connected" | "warning" | "error";
+
 export interface HealthResponse {
   status: string;
   camera_running?: boolean;
-  inference_fps?: number;
+  inference_fps?: number | null;
   source_mode?: SourceMode;
   source_title?: string;
+  source_status?: string | null;
+  classifier_mode?: string | null;
+  classifier_warning?: string | null;
+}
+
+export interface TelemetryMessage {
+  kind: "telemetry";
+  persons?: number;
+  fall_score?: number;
+  aggression_score?: number;
+  classifier_mode?: string | null;
+  classifier_warning?: string | null;
+  inference_fps?: number | null;
+  source_status?: string | null;
 }
 
 export interface EventRecord {
@@ -17,14 +33,94 @@ export interface EventRecord {
   status: "pending" | "confirmed" | "false_positive";
 }
 
+type ThresholdKey = "jev_fall_threshold" | "jev_aggression_threshold";
+type SourceFeedbackKind = "loading" | "error" | "success" | "info" | "none";
+
+const THRESHOLD_DEBOUNCE_MS = 200;
+const RECONNECT_DELAY_MS = 3000;
+
 function formatDateTime(tsSeconds: number): string {
   return new Date(tsSeconds * 1000).toLocaleString();
 }
 
+function toFiniteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function truncateText(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, maxLen - 1)}…`;
+}
+
+function formatClassifierMode(mode: string): { label: string; tone: PillTone } {
+  const normalized = mode.trim().toLowerCase();
+  switch (normalized) {
+    case "jev":
+      return { label: "Jev", tone: "connected" };
+    case "local_gpu":
+      return { label: "Local GPU RTX", tone: "connected" };
+    case "kinematic":
+      return { label: "Cinemático", tone: "neutral" };
+    case "jev_fallback_local":
+      return { label: "Local GPU RTX (respaldo)", tone: "warning" };
+    case "jev_fallback_kinematic":
+      return { label: "Cinemático (respaldo)", tone: "warning" };
+    default: {
+      if (normalized.includes("fallback") && normalized.includes("local")) {
+        return { label: "Local GPU RTX (respaldo)", tone: "warning" };
+      }
+      if (normalized.includes("fallback") && normalized.includes("kinematic")) {
+        return { label: "Cinemático (respaldo)", tone: "warning" };
+      }
+      if (normalized.includes("local")) {
+        return { label: "Local GPU RTX", tone: "connected" };
+      }
+      if (normalized.includes("kinematic")) {
+        return { label: "Cinemático", tone: "neutral" };
+      }
+      if (normalized.includes("jev")) {
+        return { label: "Jev", tone: "connected" };
+      }
+      return { label: mode.trim(), tone: "neutral" };
+    }
+  }
+}
+
+function formatSourceStatusSuffix(
+  status: string | null,
+): { suffix: string; tone: PillTone | null } {
+  if (!status) return { suffix: "", tone: null };
+  const normalized = status.trim().toLowerCase();
+  switch (normalized) {
+    case "running":
+      return { suffix: "", tone: "connected" };
+    case "eof":
+      return { suffix: " · Video finalizado", tone: "warning" };
+    case "retrying":
+      return { suffix: " · Reconectando...", tone: "warning" };
+    case "starting":
+      return { suffix: " · Iniciando...", tone: "neutral" };
+    case "idle":
+      return { suffix: " · En espera", tone: "neutral" };
+    case "stopped":
+      return { suffix: " · Detenida", tone: "neutral" };
+    case "unavailable":
+      return { suffix: " · Sin señal", tone: "error" };
+    case "error":
+      return { suffix: " · Error", tone: "error" };
+    default:
+      return { suffix: ` · ${status.trim()}`, tone: "neutral" };
+  }
+}
+
 export function initLiveMonitor(backendUrl: string): void {
   const videoEl = document.getElementById("live-video") as HTMLVideoElement | null;
+  const classifierStatusEl = document.getElementById("classifier-status");
+  const classifierWarningEl = document.getElementById("classifier-warning") as HTMLElement | null;
+  const classifierWarningTextEl = document.getElementById("classifier-warning-text");
   const webrtcPill = document.getElementById("webrtc-status");
   const wsPill = document.getElementById("ws-status");
+  const activeBarEl = document.getElementById("active-bar");
   const badgeEl = document.getElementById("event-badge");
   const metaEl = document.getElementById("event-meta");
   const confirmBtn = document.getElementById("btn-confirm") as HTMLButtonElement | null;
@@ -47,36 +143,69 @@ export function initLiveMonitor(backendUrl: string): void {
   let recentEvents: EventRecord[] = [];
   let isSwitchingSource = false;
 
-  function setStatusPill(el: HTMLElement | null, label: string, connected: boolean): void {
+  let currentSourceMode: SourceMode = "webcam";
+  let currentSourceTitle = "Webcam";
+  let currentSourceStatus: string | null = null;
+  let currentCameraRunning = false;
+
+  let currentClassifierMode: string | null = null;
+  let currentClassifierWarning: string | null = null;
+  let currentInferenceFps: number | null = null;
+
+  let pendingThresholds: Partial<Record<ThresholdKey, number>> = {};
+  let thresholdSaveTimer: number | null = null;
+
+  let currentPc: RTCPeerConnection | null = null;
+  let webrtcReconnectTimer: number | null = null;
+
+  let currentWs: WebSocket | null = null;
+  let wsReconnectTimer: number | null = null;
+  let hasWsOpenedOnce = false;
+  let initialLoadFailed = false;
+
+  function setStatusPill(
+    el: HTMLElement | null,
+    label: string,
+    tone: PillTone | boolean,
+    tooltip?: string,
+  ): void {
     if (!el) return;
     el.textContent = label;
-    el.classList.toggle("connected", connected);
+    if (tooltip !== undefined) {
+      el.title = tooltip;
+    } else {
+      el.removeAttribute("title");
+    }
+    const resolved: PillTone =
+      typeof tone === "boolean" ? (tone ? "connected" : "neutral") : tone;
+    el.className = resolved === "neutral" ? "pill" : `pill ${resolved}`;
   }
 
-  function renderActiveEvent(ev: EventRecord | null): void {
-    activeEvent = ev;
-    if (!ev) {
-      if (badgeEl) {
-        badgeEl.textContent = "Sin eventos activos";
-        badgeEl.className = "badge idle";
-      }
-      if (metaEl) metaEl.textContent = "Esperando detecciones confirmadas...";
-      if (confirmBtn) confirmBtn.disabled = true;
-      if (fpBtn) fpBtn.disabled = true;
-      return;
+  function renderClassifierStatus(): void {
+    const fpsText =
+      currentInferenceFps !== null ? ` · ${currentInferenceFps.toFixed(1)} FPS` : "";
+
+    if (currentClassifierMode) {
+      const { label, tone } = formatClassifierMode(currentClassifierMode);
+      const effectiveTone: PillTone = currentClassifierWarning ? "warning" : tone;
+      setStatusPill(classifierStatusEl, `Detector: ${label}${fpsText}`, effectiveTone);
+    } else if (currentInferenceFps !== null) {
+      const tone: PillTone = currentClassifierWarning ? "warning" : "neutral";
+      setStatusPill(classifierStatusEl, `Detector: Activo${fpsText}`, tone);
+    } else {
+      const tone: PillTone = currentClassifierWarning ? "warning" : "neutral";
+      setStatusPill(classifierStatusEl, "Detector: —", tone);
     }
 
-    const isFall = ev.event_type === "FALL";
-    if (badgeEl) {
-      badgeEl.textContent = isFall ? "CAÍDA" : "AGRESIÓN";
-      badgeEl.className = `badge ${isFall ? "fall" : "aggression"}`;
+    if (classifierWarningEl && classifierWarningTextEl) {
+      if (currentClassifierWarning) {
+        classifierWarningTextEl.textContent = currentClassifierWarning;
+        classifierWarningEl.hidden = false;
+      } else {
+        classifierWarningTextEl.textContent = "";
+        classifierWarningEl.hidden = true;
+      }
     }
-    if (metaEl) {
-      const pct = Math.round(ev.confidence * 100);
-      metaEl.textContent = `${formatDateTime(ev.timestamp)} · Confianza ${pct}% · Estado: ${ev.status}`;
-    }
-    if (confirmBtn) confirmBtn.disabled = false;
-    if (fpBtn) fpBtn.disabled = false;
   }
 
   function renderRecentList(): void {
@@ -84,6 +213,9 @@ export function initLiveMonitor(backendUrl: string): void {
     recentListEl.innerHTML = "";
     for (const ev of recentEvents) {
       const tr = document.createElement("tr");
+      if (activeEvent && ev.id === activeEvent.id) {
+        tr.classList.add("selected");
+      }
 
       const tdType = document.createElement("td");
       const badge = document.createElement("span");
@@ -105,23 +237,61 @@ export function initLiveMonitor(backendUrl: string): void {
       tr.appendChild(tdTime);
       tr.appendChild(tdConf);
       tr.appendChild(tdStatus);
-      tr.addEventListener("click", () => renderActiveEvent(ev));
+      tr.addEventListener("click", () => renderActiveEvent(ev, false));
       recentListEl.appendChild(tr);
     }
   }
 
+  function renderActiveEvent(ev: EventRecord | null, highlight = false): void {
+    activeEvent = ev;
+    if (!ev) {
+      if (badgeEl) {
+        badgeEl.textContent = "Sin eventos activos";
+        badgeEl.className = "badge idle";
+      }
+      if (metaEl) metaEl.textContent = "Esperando detecciones confirmadas...";
+      if (confirmBtn) confirmBtn.disabled = true;
+      if (fpBtn) fpBtn.disabled = true;
+      renderRecentList();
+      return;
+    }
+
+    const isFall = ev.event_type === "FALL";
+    if (badgeEl) {
+      badgeEl.textContent = isFall ? "CAÍDA" : "AGRESIÓN";
+      badgeEl.className = `badge ${isFall ? "fall" : "aggression"}`;
+    }
+    if (metaEl) {
+      const pct = Math.round(ev.confidence * 100);
+      metaEl.textContent = `${formatDateTime(ev.timestamp)} · Confianza ${pct}% · Estado: ${ev.status}`;
+    }
+    if (confirmBtn) confirmBtn.disabled = false;
+    if (fpBtn) fpBtn.disabled = false;
+
+    if (highlight && activeBarEl) {
+      activeBarEl.classList.remove("alert-pulse");
+      void activeBarEl.offsetWidth;
+      activeBarEl.classList.add("alert-pulse");
+    }
+
+    renderRecentList();
+  }
+
   async function updateStatus(status: "confirmed" | "false_positive"): Promise<void> {
     if (!activeEvent) return;
-    const res = await fetch(`${backendUrl}/api/events/${activeEvent.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status }),
-    });
-    if (!res.ok) return;
-    const updated: EventRecord = await res.json();
-    recentEvents = recentEvents.map((e) => (e.id === updated.id ? updated : e));
-    renderActiveEvent(updated);
-    renderRecentList();
+    try {
+      const res = await fetch(`${backendUrl}/api/events/${activeEvent.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      if (!res.ok) return;
+      const updated: EventRecord = await res.json();
+      recentEvents = recentEvents.map((e) => (e.id === updated.id ? updated : e));
+      renderActiveEvent(updated, false);
+    } catch {
+      // Ignore transient network errors
+    }
   }
 
   confirmBtn?.addEventListener("click", () => void updateStatus("confirmed"));
@@ -138,10 +308,7 @@ export function initLiveMonitor(backendUrl: string): void {
     }
   }
 
-  function setSourceFeedback(
-    kind: "loading" | "error" | "success" | "none",
-    message = "",
-  ): void {
+  function setSourceFeedback(kind: SourceFeedbackKind, message = ""): void {
     if (!sourceFeedbackEl) return;
     if (kind === "none") {
       sourceFeedbackEl.hidden = true;
@@ -154,17 +321,132 @@ export function initLiveMonitor(backendUrl: string): void {
     sourceFeedbackEl.textContent = message;
   }
 
-  function updateSourcePill(mode: SourceMode, title?: string, active = true): void {
-    const label =
-      mode === "youtube"
-        ? `Fuente: YouTube (${title || "Video"})`
-        : title && title !== "Webcam"
-          ? `Fuente: ${title}`
+  function updateSourceStatusPill(force = false): void {
+    if (isSwitchingSource && !force) return;
+    const fullBase =
+      currentSourceMode === "youtube"
+        ? `Fuente: YouTube (${currentSourceTitle || "Video"})`
+        : currentSourceTitle && currentSourceTitle !== "Webcam"
+          ? `Fuente: ${currentSourceTitle}`
           : "Fuente: Cámara en vivo";
-    setStatusPill(sourceStatusEl, label, active);
+    const shortBase =
+      currentSourceMode === "youtube"
+        ? `Fuente: YouTube (${truncateText(currentSourceTitle || "Video", 36)})`
+        : currentSourceTitle && currentSourceTitle !== "Webcam"
+          ? `Fuente: ${truncateText(currentSourceTitle, 36)}`
+          : "Fuente: Cámara en vivo";
+
+    const { suffix, tone } = formatSourceStatusSuffix(currentSourceStatus);
+    const resolvedTone: PillTone = tone ?? (currentCameraRunning ? "connected" : "neutral");
+    setStatusPill(sourceStatusEl, `${shortBase}${suffix}`, resolvedTone, `${fullBase}${suffix}`);
   }
 
-  async function loadInitialEvents(): Promise<void> {
+  function applySourceStatus(rawStatus: unknown): void {
+    if (typeof rawStatus !== "string" || rawStatus.trim() === "") return;
+    const nextStatus = rawStatus.trim().toLowerCase();
+    const prevStatus = currentSourceStatus;
+    currentSourceStatus = nextStatus;
+
+    if (nextStatus === "running") {
+      currentCameraRunning = true;
+    } else if (
+      nextStatus === "eof" ||
+      nextStatus === "stopped" ||
+      nextStatus === "error" ||
+      nextStatus === "unavailable"
+    ) {
+      currentCameraRunning = false;
+    }
+
+    updateSourceStatusPill();
+
+    if (!isSwitchingSource) {
+      if (nextStatus === "eof" && prevStatus !== "eof") {
+        const msg =
+          currentSourceMode === "youtube"
+            ? "Video de YouTube finalizado (EOF). Puedes cargar otro enlace o volver a la cámara."
+            : "La fuente de video ha finalizado (EOF).";
+        setSourceFeedback("info", msg);
+      } else if (prevStatus === "eof" && nextStatus === "running") {
+        if (sourceFeedbackEl?.classList.contains("info")) {
+          setSourceFeedback("none");
+        }
+      }
+    }
+  }
+
+  function applyHealthPayload(health: HealthResponse, syncModeTab: boolean): void {
+    const mode: SourceMode = health.source_mode === "youtube" ? "youtube" : "webcam";
+    currentSourceMode = mode;
+    currentSourceTitle = health.source_title || (mode === "youtube" ? "Video" : "Webcam");
+    currentCameraRunning = Boolean(health.camera_running);
+
+    if (syncModeTab) {
+      setActiveModeUI(mode);
+    }
+
+    if (typeof health.source_status === "string" && health.source_status.trim() !== "") {
+      applySourceStatus(health.source_status);
+    } else {
+      currentSourceStatus = null;
+      updateSourceStatusPill();
+    }
+
+    const fps = toFiniteNumber(health.inference_fps);
+    if (fps !== null && fps >= 0) {
+      currentInferenceFps = fps;
+    }
+
+    if ("classifier_mode" in health) {
+      currentClassifierMode =
+        typeof health.classifier_mode === "string" && health.classifier_mode.trim() !== ""
+          ? health.classifier_mode.trim()
+          : null;
+    }
+
+    if ("classifier_warning" in health) {
+      currentClassifierWarning =
+        typeof health.classifier_warning === "string" && health.classifier_warning.trim() !== ""
+          ? health.classifier_warning.trim()
+          : null;
+    }
+
+    renderClassifierStatus();
+  }
+
+  function applyFetchedEvents(fetched: EventRecord[], isReconnect: boolean): void {
+    const prevIds = new Set(recentEvents.map((e) => e.id));
+    recentEvents = fetched;
+
+    if (isReconnect) {
+      const missedEvent =
+        recentEvents.find((e) => !prevIds.has(e.id) && e.status === "pending") ??
+        recentEvents.find((e) => !prevIds.has(e.id));
+      if (missedEvent) {
+        renderActiveEvent(missedEvent, true);
+        return;
+      }
+      if (activeEvent) {
+        const refreshed = recentEvents.find((e) => e.id === activeEvent?.id);
+        if (refreshed) {
+          renderActiveEvent(refreshed, false);
+          return;
+        }
+      }
+    }
+
+    if (!activeEvent) {
+      const pending = recentEvents.find((e) => e.status === "pending");
+      if (pending) {
+        renderActiveEvent(pending, false);
+        return;
+      }
+    }
+
+    renderRecentList();
+  }
+
+  async function loadInitialEvents(isReconnect = false): Promise<void> {
     try {
       const [evRes, cfgRes, healthRes] = await Promise.all([
         fetch(`${backendUrl}/api/events?limit=50`),
@@ -173,49 +455,68 @@ export function initLiveMonitor(backendUrl: string): void {
       ]);
       if (healthRes.ok) {
         const health: HealthResponse = await healthRes.json();
-        const mode: SourceMode = health.source_mode === "youtube" ? "youtube" : "webcam";
-        setActiveModeUI(mode);
-        updateSourcePill(mode, health.source_title, Boolean(health.camera_running));
+        applyHealthPayload(health, !isReconnect);
       }
       if (cfgRes.ok) {
-        const cfg = await cfgRes.json();
-        if (fallSlider && fallValEl) {
-          fallSlider.value = String(cfg.jev_fall_threshold);
-          fallValEl.textContent = Number(cfg.jev_fall_threshold).toFixed(2);
+        const cfg = (await cfgRes.json()) as Record<string, unknown>;
+        const fallTh = toFiniteNumber(cfg.jev_fall_threshold);
+        const aggTh = toFiniteNumber(cfg.jev_aggression_threshold);
+        if (fallSlider && fallValEl && fallTh !== null) {
+          fallSlider.value = String(fallTh);
+          fallValEl.textContent = fallTh.toFixed(2);
         }
-        if (aggSlider && aggValEl) {
-          aggSlider.value = String(cfg.jev_aggression_threshold);
-          aggValEl.textContent = Number(cfg.jev_aggression_threshold).toFixed(2);
+        if (aggSlider && aggValEl && aggTh !== null) {
+          aggSlider.value = String(aggTh);
+          aggValEl.textContent = aggTh.toFixed(2);
         }
       }
-      if (!evRes.ok) return;
-      recentEvents = await evRes.json();
-      renderRecentList();
-      const pending = recentEvents.find((e) => e.status === "pending");
-      if (pending) renderActiveEvent(pending);
+      if (evRes.ok) {
+        const fetched: EventRecord[] = await evRes.json();
+        applyFetchedEvents(fetched, isReconnect);
+      }
+      initialLoadFailed = !(evRes.ok && cfgRes.ok && healthRes.ok);
     } catch {
+      initialLoadFailed = true;
       // Backend may still be starting
     }
   }
 
-  async function saveThreshold(key: "jev_fall_threshold" | "jev_aggression_threshold", val: number) {
-    await fetch(`${backendUrl}/api/settings`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ [key]: val }),
-    });
+  async function flushThresholdUpdates(): Promise<void> {
+    const payload = pendingThresholds;
+    pendingThresholds = {};
+    if (Object.keys(payload).length === 0) return;
+    try {
+      await fetch(`${backendUrl}/api/settings`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      // Ignore transient network errors while backend restarts
+    }
+  }
+
+  function scheduleThresholdSave(key: ThresholdKey, val: number): void {
+    pendingThresholds[key] = val;
+    if (thresholdSaveTimer !== null) {
+      window.clearTimeout(thresholdSaveTimer);
+    }
+    thresholdSaveTimer = window.setTimeout(() => {
+      thresholdSaveTimer = null;
+      void flushThresholdUpdates();
+    }, THRESHOLD_DEBOUNCE_MS);
   }
 
   fallSlider?.addEventListener("input", () => {
     const val = Number(fallSlider.value);
     if (fallValEl) fallValEl.textContent = val.toFixed(2);
-    void saveThreshold("jev_fall_threshold", val);
+    scheduleThresholdSave("jev_fall_threshold", val);
   });
 
   aggSlider?.addEventListener("input", () => {
     const val = Number(aggSlider.value);
     if (aggValEl) aggValEl.textContent = val.toFixed(2);
-    void saveThreshold("jev_aggression_threshold", val);
+    scheduleThresholdSave("jev_aggression_threshold", val);
   });
 
   function setSourceControlsDisabled(disabled: boolean): void {
@@ -236,7 +537,7 @@ export function initLiveMonitor(backendUrl: string): void {
 
     isSwitchingSource = true;
     setSourceControlsDisabled(true);
-    setStatusPill(sourceStatusEl, "Fuente: Cambiando...", false);
+    setStatusPill(sourceStatusEl, "Fuente: Cambiando...", "neutral");
     setSourceFeedback(
       "loading",
       mode === "youtube"
@@ -252,14 +553,21 @@ export function initLiveMonitor(backendUrl: string): void {
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({ detail: "" }));
-        const detail = typeof err.detail === "string" && err.detail ? err.detail : `HTTP ${res.status}`;
-        setStatusPill(sourceStatusEl, "Fuente: Error", false);
+        const detail =
+          typeof err.detail === "string" && err.detail ? err.detail : `HTTP ${res.status}`;
+        currentSourceStatus = "error";
+        currentCameraRunning = false;
+        setStatusPill(sourceStatusEl, "Fuente: Error", "error");
         setSourceFeedback("error", `No se pudo iniciar la fuente: ${detail}`);
         return;
       }
       const data: { mode: SourceMode; title?: string } = await res.json();
+      currentSourceMode = data.mode;
+      currentSourceTitle = data.title || (data.mode === "youtube" ? "Video" : "Webcam");
+      currentSourceStatus = "running";
+      currentCameraRunning = true;
       setActiveModeUI(data.mode);
-      updateSourcePill(data.mode, data.title, true);
+      updateSourceStatusPill(true);
       setSourceFeedback(
         "success",
         data.mode === "youtube"
@@ -267,7 +575,9 @@ export function initLiveMonitor(backendUrl: string): void {
           : "Cámara en vivo activa.",
       );
     } catch {
-      setStatusPill(sourceStatusEl, "Fuente: Error", false);
+      currentSourceStatus = "error";
+      currentCameraRunning = false;
+      setStatusPill(sourceStatusEl, "Fuente: Error", "error");
       setSourceFeedback("error", "Error de conexión con el backend al cambiar la fuente.");
     } finally {
       isSwitchingSource = false;
@@ -296,27 +606,67 @@ export function initLiveMonitor(backendUrl: string): void {
     }
   });
 
+  function closePeerConnection(pc: RTCPeerConnection | null): void {
+    if (!pc) return;
+    pc.onconnectionstatechange = null;
+    pc.ontrack = null;
+    try {
+      pc.close();
+    } catch {
+      // Ignore already-closed peer connection errors
+    }
+  }
+
+  function scheduleWebRTCReconnect(delayMs = RECONNECT_DELAY_MS): void {
+    if (webrtcReconnectTimer !== null) return;
+    webrtcReconnectTimer = window.setTimeout(() => {
+      webrtcReconnectTimer = null;
+      void connectWebRTC();
+    }, delayMs);
+  }
+
   async function connectWebRTC(): Promise<void> {
     if (!videoEl) return;
+    if (webrtcReconnectTimer !== null) {
+      window.clearTimeout(webrtcReconnectTimer);
+      webrtcReconnectTimer = null;
+    }
+
+    if (currentPc) {
+      closePeerConnection(currentPc);
+      currentPc = null;
+    }
+
     const pc = new RTCPeerConnection();
+    currentPc = pc;
     pc.addTransceiver("video", { direction: "recvonly" });
 
     pc.ontrack = (event) => {
+      if (currentPc !== pc) return;
       if (videoEl.srcObject !== event.streams[0]) {
         videoEl.srcObject = event.streams[0];
       }
     };
 
     pc.onconnectionstatechange = () => {
-      const ok = pc.connectionState === "connected";
-      setStatusPill(webrtcPill, `WebRTC: ${pc.connectionState}`, ok);
-      if (pc.connectionState === "failed" || pc.connectionState === "closed") {
-        setTimeout(() => void connectWebRTC(), 3000);
+      if (currentPc !== pc) return;
+      const state = pc.connectionState;
+      const ok = state === "connected";
+      setStatusPill(webrtcPill, `WebRTC: ${state}`, ok);
+      if (state === "disconnected" || state === "failed" || state === "closed") {
+        closePeerConnection(pc);
+        currentPc = null;
+        setStatusPill(webrtcPill, "WebRTC: Reintentando...", false);
+        scheduleWebRTCReconnect(RECONNECT_DELAY_MS);
       }
     };
 
     try {
       const offer = await pc.createOffer();
+      if (currentPc !== pc) {
+        closePeerConnection(pc);
+        return;
+      }
       await pc.setLocalDescription(offer);
       const res = await fetch(`${backendUrl}/api/webrtc/offer`, {
         method: "POST",
@@ -325,38 +675,177 @@ export function initLiveMonitor(backendUrl: string): void {
       });
       if (!res.ok) throw new Error("SDP offer failed");
       const answer = await res.json();
+      if (currentPc !== pc) {
+        closePeerConnection(pc);
+        return;
+      }
       await pc.setRemoteDescription(new RTCSessionDescription(answer));
     } catch {
-      setStatusPill(webrtcPill, "WebRTC: Reintentando...", false);
-      pc.close();
-      setTimeout(() => void connectWebRTC(), 3000);
+      if (currentPc === pc) {
+        closePeerConnection(pc);
+        currentPc = null;
+        setStatusPill(webrtcPill, "WebRTC: Reintentando...", false);
+        scheduleWebRTCReconnect(RECONNECT_DELAY_MS);
+      } else {
+        closePeerConnection(pc);
+      }
+    }
+  }
+
+  function handleTelemetry(data: TelemetryMessage): void {
+    const persons = toFiniteNumber(data.persons) ?? 0;
+    const fallScore = toFiniteNumber(data.fall_score) ?? 0;
+    const aggScore = toFiniteNumber(data.aggression_score) ?? 0;
+
+    if (telemetryEl) {
+      telemetryEl.textContent = `Scores en vivo — Personas: ${persons} · Caída: ${fallScore.toFixed(2)} · Agresión: ${aggScore.toFixed(2)}`;
+    }
+
+    let classifierChanged = false;
+    const fps = toFiniteNumber(data.inference_fps);
+    if (fps !== null && fps >= 0) {
+      currentInferenceFps = fps;
+      classifierChanged = true;
+    }
+
+    if ("classifier_mode" in data) {
+      currentClassifierMode =
+        typeof data.classifier_mode === "string" && data.classifier_mode.trim() !== ""
+          ? data.classifier_mode.trim()
+          : null;
+      classifierChanged = true;
+    }
+
+    if ("classifier_warning" in data) {
+      currentClassifierWarning =
+        typeof data.classifier_warning === "string" && data.classifier_warning.trim() !== ""
+          ? data.classifier_warning.trim()
+          : null;
+      classifierChanged = true;
+    }
+
+    if (classifierChanged) {
+      renderClassifierStatus();
+    }
+
+    if ("source_status" in data && typeof data.source_status === "string") {
+      applySourceStatus(data.source_status);
+    }
+  }
+
+  function scheduleWsReconnect(delayMs = RECONNECT_DELAY_MS): void {
+    if (wsReconnectTimer !== null) return;
+    wsReconnectTimer = window.setTimeout(() => {
+      wsReconnectTimer = null;
+      connectEventSocket();
+    }, delayMs);
+  }
+
+  async function syncAfterReconnect(): Promise<void> {
+    if (initialLoadFailed) {
+      await loadInitialEvents(true);
+      return;
+    }
+    try {
+      const [evRes, healthRes] = await Promise.all([
+        fetch(`${backendUrl}/api/events?limit=50`),
+        fetch(`${backendUrl}/api/health`),
+      ]);
+      if (healthRes.ok) {
+        const health: HealthResponse = await healthRes.json();
+        applyHealthPayload(health, false);
+      }
+      if (evRes.ok) {
+        const fetched: EventRecord[] = await evRes.json();
+        applyFetchedEvents(fetched, true);
+      }
+    } catch {
+      // Backend may still be recovering
     }
   }
 
   function connectEventSocket(): void {
+    if (wsReconnectTimer !== null) {
+      window.clearTimeout(wsReconnectTimer);
+      wsReconnectTimer = null;
+    }
+    if (currentWs) {
+      currentWs.onopen = null;
+      currentWs.onclose = null;
+      currentWs.onmessage = null;
+      currentWs.onerror = null;
+      if (
+        currentWs.readyState === WebSocket.OPEN ||
+        currentWs.readyState === WebSocket.CONNECTING
+      ) {
+        currentWs.close();
+      }
+      currentWs = null;
+    }
+
     const wsUrl = backendUrl.replace(/^http/, "ws") + "/ws/events";
     const ws = new WebSocket(wsUrl);
-    ws.onopen = () => setStatusPill(wsPill, "Eventos WS: Conectado", true);
-    ws.onclose = () => {
-      setStatusPill(wsPill, "Eventos WS: Reintentando...", false);
-      setTimeout(connectEventSocket, 3000);
+    currentWs = ws;
+
+    ws.onopen = () => {
+      if (currentWs !== ws) return;
+      setStatusPill(wsPill, "Eventos WS: Conectado", true);
+      const isReconnect = hasWsOpenedOnce;
+      hasWsOpenedOnce = true;
+      if (isReconnect || initialLoadFailed) {
+        void syncAfterReconnect();
+      }
     };
+
+    ws.onclose = () => {
+      if (currentWs !== ws) return;
+      currentWs = null;
+      setStatusPill(wsPill, "Eventos WS: Reintentando...", false);
+      scheduleWsReconnect(RECONNECT_DELAY_MS);
+    };
+
     ws.onmessage = (msg) => {
-      const data = JSON.parse(msg.data);
-      if (data.kind === "telemetry") {
-        if (telemetryEl) {
-          telemetryEl.textContent = `Scores en vivo — Personas: ${data.persons} · Caída: ${Number(data.fall_score).toFixed(2)} · Agresión: ${Number(data.aggression_score).toFixed(2)}`;
-        }
+      if (currentWs !== ws) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(String(msg.data));
+      } catch {
         return;
       }
-      const ev: EventRecord = data;
-      recentEvents = [ev, ...recentEvents.filter((e) => e.id !== ev.id)].slice(0, 50);
-      renderRecentList();
-      if (!activeEvent || activeEvent.status !== "pending") {
-        renderActiveEvent(ev);
+      if (!parsed || typeof parsed !== "object") return;
+      const data = parsed as Record<string, unknown>;
+
+      if (data.kind === "telemetry") {
+        handleTelemetry(data as unknown as TelemetryMessage);
+        return;
       }
+
+      const isEventPayload =
+        data.kind === "event" ||
+        (typeof data.id === "string" &&
+          (data.event_type === "FALL" || data.event_type === "AGGRESSION"));
+      if (!isEventPayload) return;
+
+      const ev: EventRecord = {
+        id: String(data.id),
+        camera_id: typeof data.camera_id === "string" ? data.camera_id : "cam-1",
+        event_type: data.event_type === "FALL" ? "FALL" : "AGGRESSION",
+        timestamp: toFiniteNumber(data.timestamp) ?? Date.now() / 1000,
+        confidence: toFiniteNumber(data.confidence) ?? 0,
+        status:
+          data.status === "confirmed" || data.status === "false_positive"
+            ? data.status
+            : "pending",
+      };
+      recentEvents = [ev, ...recentEvents.filter((e) => e.id !== ev.id)].slice(0, 50);
+      renderActiveEvent(ev, true);
     };
   }
+
+  window.addEventListener("beforeunload", () => {
+    closePeerConnection(currentPc);
+    currentPc = null;
+  });
 
   void loadInitialEvents();
   void connectWebRTC();
